@@ -1,9 +1,10 @@
 from pathlib import Path
+import json
 import spacy
 from pdf_features import PdfFeatures
 from pdf_annotate import PdfAnnotator, Location, Appearance
 
-from configuration import PDFS_DIR, VISUALIZATIONS_DIR
+from configuration import PDFS_DIR, VISUALIZATIONS_DIR, VGT_JSONS_DIR
 
 nlp = spacy.load("en_legal_ner_sm")
 
@@ -44,8 +45,19 @@ def _estimate_text_width(text: str) -> float:
     return narrow_count * 0.65 + normal_count * 1.0 + wide_count * 1.4
 
 
-def annotate_pdf_with_labels(input_pdf: Path):
-    output_pdf = VISUALIZATIONS_DIR / f"{input_pdf.name}"
+def annotate_pdf_with_labels(input_pdf: Path, mode: str = "whole"):
+    """
+    Annotate PDF with entity labels.
+    
+    Args:
+        input_pdf: Path to input PDF file
+        mode: Processing mode - "whole", "sentences", or "segments"
+    """
+    # Create output filename with mode suffix
+    pdf_name = input_pdf.stem
+    pdf_ext = input_pdf.suffix
+    output_pdf = VISUALIZATIONS_DIR / f"{pdf_name}_opennyai_{mode}{pdf_ext}"
+    
     pdf_features = PdfFeatures.from_pdf_path(input_pdf)
     if pdf_features is None:
         print("Error: Could not load PDF")
@@ -56,10 +68,58 @@ def annotate_pdf_with_labels(input_pdf: Path):
         page_num = token.page_number
         page_heights[page_num] = page.page_height
 
-    # Build token list and text for spaCy
+    # Build token list and full text
     tokens_list = list(pdf_features.loop_tokens())
-    text = " ".join([t.content for _, t in tokens_list])
-    doc = nlp(text)
+    full_text = " ".join([t.content for _, t in tokens_list])
+    
+    # Process entities based on mode
+    if mode == "whole":
+        entities = _process_whole_text(full_text)
+    elif mode == "sentences":
+        entities = _process_sentences(full_text)
+    elif mode == "segments":
+        entities = _process_segments(input_pdf.stem)
+    else:
+        raise ValueError(f"Unknown mode: {mode}. Must be 'whole', 'sentences', or 'segments'")
+    
+    # Build token positions with precise character mapping
+    token_positions = []
+    char_pos_to_token = {}  # Maps character position in text to token index and offset
+    
+    char_pos = 0
+    for idx, (_, token) in enumerate(tokens_list):
+        token_text = token.content
+        
+        token_positions.append(
+            {
+                "text": token_text,
+                "start_char": char_pos,
+                "end_char": char_pos + len(token_text),
+                "page": token.page_number,
+                "left": token.bounding_box.left,
+                "top": token.bounding_box.top,
+                "bottom": token.bounding_box.bottom,
+                "width": token.bounding_box.width,
+                "height": token.bounding_box.height,
+            }
+        )
+        
+        # Map each character position in this token
+        for i in range(len(token_text)):
+            char_pos_to_token[char_pos + i] = {
+                "token_idx": idx,
+                "char_offset": i,
+            }
+        
+        char_pos += len(token_text)
+        
+        # Add space mapping (except after last token)
+        if idx < len(tokens_list) - 1:
+            char_pos_to_token[char_pos] = {
+                "token_idx": idx,  # Space belongs to previous token
+                "char_offset": len(token_text),  # After token
+            }
+            char_pos += 1
     
     # Build token positions with precise character mapping
     token_positions = []
@@ -102,11 +162,12 @@ def annotate_pdf_with_labels(input_pdf: Path):
 
     annotator = PdfAnnotator(str(input_pdf))
 
-    for ent in doc.ents:
-        ent_label = ent.label_
-        ent_start = ent.start_char
-        ent_end = ent.end_char
-        ent_text = ent.text.strip()
+    # Process each entity and map it to PDF coordinates
+    for ent_info in entities:
+        ent_label = ent_info["label"]
+        ent_start = ent_info["start_char"]
+        ent_end = ent_info["end_char"]
+        ent_text = ent_info["text"].strip()
 
         if not ent_text or ent_start not in char_pos_to_token:
             continue
@@ -114,7 +175,7 @@ def annotate_pdf_with_labels(input_pdf: Path):
         # Find all character positions that belong to this entity (excluding spaces)
         entity_segments = {}  # token_idx -> {token, char_start, char_end}
         
-        for char_pos in range(ent_start, min(ent_end, len(text))):
+        for char_pos in range(ent_start, min(ent_end, len(full_text))):
             if char_pos not in char_pos_to_token:
                 continue
                 
@@ -274,18 +335,132 @@ def annotate_pdf_with_labels(input_pdf: Path):
                 )
 
     annotator.write(str(output_pdf))
-    print(f"Annotated PDF saved to {output_pdf}")
+    print(f"Annotated PDF saved to {output_pdf} ({mode} mode)")
+
+
+def _process_whole_text(text: str) -> list:
+    """Process entire text at once."""
+    doc = nlp(text)
+    entities = []
+    for ent in doc.ents:
+        entities.append({
+            "label": ent.label_,
+            "start_char": ent.start_char,
+            "end_char": ent.end_char,
+            "text": ent.text,
+        })
+    return entities
+
+
+def _process_sentences(text: str) -> list:
+    """Process text split by sentences (dots)."""
+    # Split by dots but keep track of positions
+    sentences = []
+    start = 0
+    
+    # Find all sentence boundaries (dots followed by space or end)
+    for i, char in enumerate(text):
+        if char == ".":
+            # Check if this is a sentence boundary (followed by space or end)
+            if i + 1 >= len(text) or text[i + 1] == " ":
+                sentences.append((start, i + 1))  # Include the dot
+                start = i + 1
+                # Skip space if present
+                if i + 1 < len(text) and text[i + 1] == " ":
+                    start += 1
+    
+    # Add remaining text if any
+    if start < len(text):
+        sentences.append((start, len(text)))
+    
+    entities = []
+    for sent_start, sent_end in sentences:
+        sentence = text[sent_start:sent_end]
+        if not sentence.strip():
+            continue
+            
+        doc = nlp(sentence)
+        for ent in doc.ents:
+            # Map entity positions back to full text
+            entities.append({
+                "label": ent.label_,
+                "start_char": sent_start + ent.start_char,
+                "end_char": sent_start + ent.end_char,
+                "text": ent.text,
+            })
+    
+    return entities
+
+
+def _process_segments(pdf_name: str) -> list:
+    """Process text using segments from JSON file."""
+    segments_file = VGT_JSONS_DIR / f"{pdf_name}.json"
+    
+    if not segments_file.exists():
+        print(f"Warning: Segments file not found: {segments_file}")
+        return []
+    
+    segments = json.load(open(segments_file))
+    entities = []
+    
+    # Load full PDF text for matching
+    pdf_path = PDFS_DIR / f"{pdf_name}.pdf"
+    pdf_features = PdfFeatures.from_pdf_path(pdf_path)
+    if pdf_features is None:
+        print(f"Error: Could not load PDF {pdf_path}")
+        return []
+    
+    full_text = " ".join([t.content for _, t in pdf_features.loop_tokens()])
+    search_offset = 0
+    
+    for segment in segments:
+        segment_text = segment.get("text", "").strip()
+        if not segment_text:
+            continue
+        
+        # Process segment with spaCy
+        doc = nlp(segment_text)
+        for ent in doc.ents:
+            ent_text = ent.text.strip()
+            if not ent_text:
+                continue
+            
+            # Try to find entity text in full text, starting from current search position
+            # This handles cases where segments appear in order in the PDF
+            search_start = full_text.find(ent_text, search_offset)
+            
+            if search_start == -1:
+                # If not found from offset, try searching from beginning
+                # (entity might appear in a different segment order)
+                search_start = full_text.find(ent_text)
+            
+            if search_start != -1:
+                entities.append({
+                    "label": ent.label_,
+                    "start_char": search_start,
+                    "end_char": search_start + len(ent_text),
+                    "text": ent_text,
+                })
+                # Update search offset to avoid finding the same entity multiple times
+                search_offset = max(search_offset, search_start + len(ent_text))
+    
+    return entities
 
 
 def check_cejil3():
-    annotate_pdf_with_labels(PDFS_DIR / "cejil3.pdf")
-    pdf_features = PdfFeatures.from_pdf_path("pdfs/cejil3.pdf")
-    if pdf_features is None:
-        return
-    text = " ".join([t.content for _, t in pdf_features.loop_tokens()])
-    doc = nlp(text)
-    for ent in doc.ents:
-        print(ent, ent.label_)
+    pdf_path = PDFS_DIR / "cejil3.pdf"
+    
+    # Generate visualizations for all three modes
+    print("Processing with 'whole' mode...")
+    annotate_pdf_with_labels(pdf_path, mode="whole")
+    
+    print("Processing with 'sentences' mode...")
+    annotate_pdf_with_labels(pdf_path, mode="sentences")
+    
+    print("Processing with 'segments' mode...")
+    annotate_pdf_with_labels(pdf_path, mode="segments")
+    
+    print("\nAll visualizations generated!")
 
 
 if __name__ == "__main__":
