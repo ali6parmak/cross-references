@@ -5,6 +5,7 @@ from configuration import PDFS_DIR, VGT_JSONS_DIR
 
 nlp = spacy.load("en_legal_ner_sm")
 
+
 def check_cejil3():
     pdf_features = PdfFeatures.from_pdf_path(PDFS_DIR / "cejil3.pdf")
     if pdf_features is None:
@@ -18,15 +19,17 @@ def check_cejil3():
             entities.append(ent)
     print("num of entities:", len(entities))
 
+
 def check_cejil3_segments():
     segments = json.load(open(VGT_JSONS_DIR / "cejil3.json"))
-    entities = []   
+    entities = []
     for segment in segments:
         text = segment["text"]
         doc = nlp(text)
         for ent in doc.ents:
             entities.append(ent)
     print("num of entities:", len(entities))
+
 
 if __name__ == "__main__":
     check_cejil3()
